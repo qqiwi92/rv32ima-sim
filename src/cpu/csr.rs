@@ -108,3 +108,121 @@ impl Default for CsrFile {
             mip: 0,
             stvec: 0,
             scounteren: 0,
+            sscratch: 0,
+            sepc: 0,
+            scause: 0,
+            stval: 0,
+            satp: 0,
+            cycle: 0,
+            instret: 0,
+            mhartid: 0,
+        }
+    }
+}
+
+impl CsrFile {
+    pub fn check_privilege(&self, addr: u16, mode: PrivilegeMode) -> bool {
+        let req_priv = ((addr >> 8) & 0b11) as u8;
+        (mode as u8) >= req_priv
+    }
+
+    pub fn is_read_only(addr: u16) -> bool {
+        ((addr >> 10) & 0b11) == 0b11
+    }
+
+    pub fn read(&self, addr: u16, time: u64) -> Option<u32> {
+        match addr {
+            MVENDORID | MARCHID | MIMPID => Some(0),
+            MHARTID => Some(self.mhartid),
+            MSTATUS => Some(self.mstatus),
+            MSTATUSH => Some(0),
+            MISA => Some(self.misa),
+            MEDELEG => Some(self.medeleg),
+            MIDELEG => Some(self.mideleg),
+            MIE => Some(self.mie),
+            MTVEC => Some(self.mtvec),
+            MCOUNTEREN => Some(self.mcounteren),
+            MSCRATCH => Some(self.mscratch),
+            MEPC => Some(self.mepc),
+            MCAUSE => Some(self.mcause),
+            MTVAL => Some(self.mtval),
+            MIP => Some(self.mip),
+
+            SSTATUS => Some(self.mstatus & SSTATUS_MASK),
+            SIE => Some(self.mie & self.mideleg),
+            STVEC => Some(self.stvec),
+            SCOUNTEREN => Some(self.scounteren),
+            SSCRATCH => Some(self.sscratch),
+            SEPC => Some(self.sepc),
+            SCAUSE => Some(self.scause),
+            STVAL => Some(self.stval),
+            SIP => Some(self.mip & self.mideleg),
+            SATP => Some(self.satp),
+
+            CYCLE => Some(self.cycle as u32),
+            CYCLEH => Some((self.cycle >> 32) as u32),
+            TIME => Some(time as u32),
+            TIMEH => Some((time >> 32) as u32),
+            INSTRET => Some(self.instret as u32),
+            INSTRETH => Some((self.instret >> 32) as u32),
+            _ => None,
+        }
+    }
+
+    pub fn write(&mut self, addr: u16, val: u32) -> bool {
+        match addr {
+            MSTATUS => {
+                let mask = MSTATUS_SIE
+                    | MSTATUS_MIE
+                    | MSTATUS_SPIE
+                    | MSTATUS_MPIE
+                    | MSTATUS_SPP
+                    | MSTATUS_MPP
+                    | MSTATUS_SUM
+                    | MSTATUS_MXR
+                    | MSTATUS_TVM
+                    | MSTATUS_TW
+                    | MSTATUS_TSR;
+                self.mstatus = (self.mstatus & !mask) | (val & mask);
+            }
+            MSTATUSH | MISA => {}
+            MEDELEG => self.medeleg = val & 0xFFFF,
+            MIDELEG => self.mideleg = val & SIP_MASK,
+            MIE => self.mie = val,
+            MTVEC => self.mtvec = val & !0b10,
+            MCOUNTEREN => self.mcounteren = val,
+            MSCRATCH => self.mscratch = val,
+            MEPC => self.mepc = val & !0b11,
+            MCAUSE => self.mcause = val,
+            MTVAL => self.mtval = val,
+            MIP => {
+
+                self.mip = (self.mip & !SIP_MASK) | (val & SIP_MASK);
+            }
+
+            SSTATUS => {
+                self.mstatus = (self.mstatus & !SSTATUS_MASK) | (val & SSTATUS_MASK);
+            }
+            SIE => {
+                let mask = self.mideleg;
+                self.mie = (self.mie & !mask) | (val & mask);
+            }
+            STVEC => self.stvec = val & !0b10,
+            SCOUNTEREN => self.scounteren = val,
+            SSCRATCH => self.sscratch = val,
+            SEPC => self.sepc = val & !0b11,
+            SCAUSE => self.scause = val,
+            STVAL => self.stval = val,
+            SIP => {
+                let mask = self.mideleg & MIP_SSIP;
+                self.mip = (self.mip & !mask) | (val & mask);
+            }
+            SATP => {
+
+                self.satp = val;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
