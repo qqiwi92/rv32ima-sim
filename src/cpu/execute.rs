@@ -178,3 +178,190 @@ pub fn step_instruction<M: MemorySystem>(cpu: &mut Cpu, mem: &mut M) -> Result<(
 
                 (0x01, 0x0) => v1.wrapping_mul(v2),
                 (0x01, 0x1) => {
+                    (((v1 as i32 as i64).wrapping_mul(v2 as i32 as i64)) >> 32) as u32
+                }
+                (0x01, 0x2) => {
+                    (((v1 as i32 as i64).wrapping_mul(v2 as u64 as i64)) >> 32) as u32
+                }
+                (0x01, 0x3) => {
+                    (((v1 as u64).wrapping_mul(v2 as u64)) >> 32) as u32
+                }
+                (0x01, 0x4) => {
+                    let a = v1 as i32;
+                    let b = v2 as i32;
+                    if b == 0 {
+                        u32::MAX
+                    } else if a == i32::MIN && b == -1 {
+                        i32::MIN as u32
+                    } else {
+                        a.wrapping_div(b) as u32
+                    }
+                }
+                (0x01, 0x5) => {
+                    if v2 == 0 { u32::MAX } else { v1 / v2 }
+                }
+                (0x01, 0x6) => {
+                    let a = v1 as i32;
+                    let b = v2 as i32;
+                    if b == 0 {
+                        v1
+                    } else if a == i32::MIN && b == -1 {
+                        0
+                    } else {
+                        a.wrapping_rem(b) as u32
+                    }
+                }
+                (0x01, 0x7) => {
+                    if v2 == 0 { v1 } else { v1 % v2 }
+                }
+                _ => return Err(Trap::IllegalInstruction(inst)),
+            };
+            cpu.write_reg(rd, res);
+        }
+
+        0x0F => {
+            if funct3 != 0x0 && funct3 != 0x1 {
+                return Err(Trap::IllegalInstruction(inst));
+            }
+        }
+
+        0x2F => {
+            if funct3 != 0x2 {
+                return Err(Trap::IllegalInstruction(inst));
+            }
+            let addr = cpu.read_reg(rs1);
+            let funct5 = funct7 >> 2;
+            match funct5 {
+                0x02 => {
+
+                    if rs2 != 0 {
+                        return Err(Trap::IllegalInstruction(inst));
+                    }
+                    let val = mem.load32(cpu, addr)?;
+                    cpu.reservation = Some(addr);
+                    cpu.write_reg(rd, val);
+                }
+                0x03 => {
+
+                    let val = cpu.read_reg(rs2);
+                    if cpu.reservation == Some(addr) {
+                        mem.store32(cpu, addr, val)?;
+                        cpu.reservation = None;
+                        cpu.write_reg(rd, 0);
+                    } else {
+                        cpu.reservation = None;
+                        cpu.write_reg(rd, 1);
+                    }
+                }
+                0x01 | 0x00 | 0x04 | 0x0C | 0x08 | 0x10 | 0x14 | 0x18 | 0x1C => {
+                    let old = mem.load32(cpu, addr)?;
+                    let src = cpu.read_reg(rs2);
+                    let new = match funct5 {
+                        0x01 => src,
+                        0x00 => old.wrapping_add(src),
+                        0x04 => old ^ src,
+                        0x0C => old & src,
+                        0x08 => old | src,
+                        0x10 => (old as i32).min(src as i32) as u32,
+                        0x14 => (old as i32).max(src as i32) as u32,
+                        0x18 => old.min(src),
+                        0x1C => old.max(src),
+                        _ => unreachable!(),
+                    };
+                    mem.store32(cpu, addr, new)?;
+                    cpu.write_reg(rd, old);
+                }
+                _ => return Err(Trap::IllegalInstruction(inst)),
+            }
+        }
+
+        0x73 => {
+            if funct3 == 0 {
+                match inst {
+                    0x0000_0073 => {
+                        return Err(match cpu.mode {
+                            PrivilegeMode::User => Trap::EnvironmentCallFromU,
+                            PrivilegeMode::Supervisor => Trap::EnvironmentCallFromS,
+                            PrivilegeMode::Machine => Trap::EnvironmentCallFromM,
+                        });
+                    }
+                    0x0010_0073 => return Err(Trap::Breakpoint(pc)),
+                    0x1020_0073 => {
+                        if cpu.mode < PrivilegeMode::Supervisor {
+                            return Err(Trap::IllegalInstruction(inst));
+                        }
+                        cpu.sret();
+                        return Ok(());
+                    }
+                    0x3020_0073 => {
+                        if cpu.mode != PrivilegeMode::Machine {
+                            return Err(Trap::IllegalInstruction(inst));
+                        }
+                        cpu.mret();
+                        return Ok(());
+                    }
+                    0x1050_0073 => {
+
+                        if cpu.mode == PrivilegeMode::User {
+                            return Err(Trap::IllegalInstruction(inst));
+                        }
+                        cpu.wfi = true;
+                    }
+                    _ if funct7 == 0x09 && rd == 0 => {
+
+                        if cpu.mode < PrivilegeMode::Supervisor {
+                            return Err(Trap::IllegalInstruction(inst));
+                        }
+                        let vaddr = if rs1 == 0 { None } else { Some(cpu.read_reg(rs1)) };
+                        let asid = if rs2 == 0 {
+                            None
+                        } else {
+                            Some((cpu.read_reg(rs2) & 0x1FF) as u16)
+                        };
+                        mem.sfence_vma(vaddr, asid);
+                    }
+                    _ => return Err(Trap::IllegalInstruction(inst)),
+                }
+            } else {
+
+                let csr_addr = (inst >> 20) as u16;
+                if !cpu.csr.check_privilege(csr_addr, cpu.mode) {
+                    return Err(Trap::IllegalInstruction(inst));
+                }
+                let is_write = match funct3 {
+                    0x1 | 0x5 => true,
+                    0x2 | 0x3 | 0x6 | 0x7 => rs1 != 0,
+                    _ => return Err(Trap::IllegalInstruction(inst)),
+                };
+                if is_write && CsrFile::is_read_only(csr_addr) {
+                    return Err(Trap::IllegalInstruction(inst));
+                }
+                let old = cpu
+                    .csr
+                    .read(csr_addr, mem.time())
+                    .ok_or(Trap::IllegalInstruction(inst))?;
+                let src = match funct3 {
+                    0x1 | 0x2 | 0x3 => cpu.read_reg(rs1),
+                    0x5 | 0x6 | 0x7 => rs1,
+                    _ => unreachable!(),
+                };
+                if is_write {
+                    let new = match funct3 {
+                        0x1 | 0x5 => src,
+                        0x2 | 0x6 => old | src,
+                        0x3 | 0x7 => old & !src,
+                        _ => unreachable!(),
+                    };
+                    cpu.csr.write(csr_addr, new);
+                }
+                cpu.write_reg(rd, old);
+            }
+        }
+        _ => return Err(Trap::IllegalInstruction(inst)),
+    }
+
+    cpu.pc = next_pc;
+    cpu.csr.cycle = cpu.csr.cycle.wrapping_add(1);
+    cpu.csr.instret = cpu.csr.instret.wrapping_add(1);
+    Ok(())
+}
