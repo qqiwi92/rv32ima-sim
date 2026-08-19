@@ -118,3 +118,119 @@ impl Mmu {
         let sum = (cpu.csr.mstatus & MSTATUS_SUM) != 0;
         let mxr = (cpu.csr.mstatus & MSTATUS_MXR) != 0;
 
+        if cpu.mode == PrivilegeMode::User && !entry.u {
+            return Err(Self::page_fault(access, vaddr));
+        }
+        if cpu.mode == PrivilegeMode::Supervisor && entry.u && !sum {
+            return Err(Self::page_fault(access, vaddr));
+        }
+
+        let allowed = match access {
+            AccessType::Instruction => entry.x,
+            AccessType::Load => entry.r || (mxr && entry.x),
+            AccessType::Store => entry.w,
+        };
+        if !allowed {
+            return Err(Self::page_fault(access, vaddr));
+        }
+        if !entry.a || (access == AccessType::Store && !entry.d) {
+            return Err(Self::page_fault(access, vaddr));
+        }
+        Ok(())
+    }
+
+    pub fn translate<F>(
+        &mut self,
+        cpu: &Cpu,
+        vaddr: u32,
+        access: AccessType,
+        mut read_phys32: F,
+    ) -> Result<u64, Trap>
+    where
+        F: FnMut(u64) -> Option<u32>,
+    {
+
+        if cpu.mode == PrivilegeMode::Machine || (cpu.csr.satp >> 31) == 0 {
+            return Ok(vaddr as u64);
+        }
+
+        let vpn = vaddr >> 12;
+        let asid = ((cpu.csr.satp >> 22) & 0x1FF) as u16;
+        let idx = (vpn as usize) % self.tlb.len();
+
+        let cached = self.tlb[idx];
+        if cached.valid && cached.vpn == vpn && (cached.g || cached.asid == asid) {
+            self.record_tlb(cpu.mode, true);
+            Self::check_perms(&cached, cpu, access, vaddr)?;
+            let offset = (vaddr & 0xFFF) as u64;
+            let pa = if cached.is_superpage {
+                (((cached.ppn & !0x3FF) as u64) << 12) | ((vaddr & 0x3F_FFFF) as u64)
+            } else {
+                ((cached.ppn as u64) << 12) | offset
+            };
+            return Ok(pa);
+        }
+
+        self.record_tlb(cpu.mode, false);
+
+        let root_ppn = (cpu.csr.satp & 0x3F_FFFF) as u64;
+        let vpn1 = ((vaddr >> 22) & 0x3FF) as u64;
+        let vpn0 = ((vaddr >> 12) & 0x3FF) as u64;
+
+        let pte1_addr = (root_ppn << 12) + vpn1 * 4;
+        let pte1 = read_phys32(pte1_addr).ok_or_else(|| Self::page_fault(access, vaddr))?;
+
+        let v = (pte1 & 1) != 0;
+        let r = (pte1 & 2) != 0;
+        let w = (pte1 & 4) != 0;
+        let x = (pte1 & 8) != 0;
+        if !v || (!r && w) {
+            return Err(Self::page_fault(access, vaddr));
+        }
+
+        let (pte, is_superpage) = if r || x {
+
+            if ((pte1 >> 10) & 0x3FF) != 0 {
+                return Err(Self::page_fault(access, vaddr));
+            }
+            (pte1, true)
+        } else {
+            let next_ppn = ((pte1 >> 10) & 0x3F_FFFF) as u64;
+            let pte0_addr = (next_ppn << 12) + vpn0 * 4;
+            let pte0 = read_phys32(pte0_addr).ok_or_else(|| Self::page_fault(access, vaddr))?;
+            let v0 = (pte0 & 1) != 0;
+            let r0 = (pte0 & 2) != 0;
+            let w0 = (pte0 & 4) != 0;
+            let x0 = (pte0 & 8) != 0;
+            if !v0 || (!r0 && w0) || (!r0 && !x0) {
+                return Err(Self::page_fault(access, vaddr));
+            }
+            (pte0, false)
+        };
+
+        let entry = TlbEntry {
+            valid: true,
+            vpn,
+            asid,
+            ppn: (pte >> 10) & 0x3F_FFFF,
+            is_superpage,
+            r: (pte & 2) != 0,
+            w: (pte & 4) != 0,
+            x: (pte & 8) != 0,
+            u: (pte & 16) != 0,
+            g: (pte & 32) != 0,
+            a: (pte & 64) != 0,
+            d: (pte & 128) != 0,
+        };
+
+        Self::check_perms(&entry, cpu, access, vaddr)?;
+        self.tlb[idx] = entry;
+
+        let pa = if is_superpage {
+            (((entry.ppn & !0x3FF) as u64) << 12) | ((vaddr & 0x3F_FFFF) as u64)
+        } else {
+            ((entry.ppn as u64) << 12) | ((vaddr & 0xFFF) as u64)
+        };
+        Ok(pa)
+    }
+}
