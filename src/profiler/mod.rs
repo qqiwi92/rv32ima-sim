@@ -147,3 +147,190 @@ impl TagePredictor {
         if total_branches & 0x3_FFFF == 0 {
             for table in &mut self.tables {
                 for entry in table.iter_mut() {
+                    entry.u >>= 1;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheLevel {
+    sets: Vec<Vec<CacheLine>>,
+    line_shift: u32,
+    pub user_hits: u64,
+    pub user_misses: u64,
+    pub kernel_hits: u64,
+    pub kernel_misses: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CacheLine {
+    valid: bool,
+    tag: u64,
+    lru_tick: u64,
+}
+
+impl CacheLevel {
+    pub fn new(num_sets: usize, ways: usize, line_size: usize) -> Self {
+        Self {
+            sets: vec![vec![CacheLine::default(); ways]; num_sets],
+            line_shift: line_size.trailing_zeros(),
+            user_hits: 0,
+            user_misses: 0,
+            kernel_hits: 0,
+            kernel_misses: 0,
+        }
+    }
+
+    pub fn access(&mut self, mode: PrivilegeMode, paddr: u64, tick: u64) -> bool {
+        let line_addr = paddr >> self.line_shift;
+        let set_idx = (line_addr as usize) % self.sets.len();
+        let tag = line_addr / (self.sets.len() as u64);
+
+        let set = &mut self.sets[set_idx];
+        for line in set.iter_mut() {
+            if line.valid && line.tag == tag {
+                line.lru_tick = tick;
+                match mode {
+                    PrivilegeMode::User => self.user_hits += 1,
+                    _ => self.kernel_hits += 1,
+                }
+                return true;
+            }
+        }
+
+        let mut victim_idx = 0;
+        let mut oldest = u64::MAX;
+        for (i, line) in set.iter().enumerate() {
+            if !line.valid {
+                victim_idx = i;
+                break;
+            }
+            if line.lru_tick < oldest {
+                oldest = line.lru_tick;
+                victim_idx = i;
+            }
+        }
+        set[victim_idx] = CacheLine {
+            valid: true,
+            tag,
+            lru_tick: tick,
+        };
+        match mode {
+            PrivilegeMode::User => self.user_misses += 1,
+            _ => self.kernel_misses += 1,
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Profiler {
+    pub enabled: bool,
+    pub tage: TagePredictor,
+    pub l1i: CacheLevel,
+    pub l1d: CacheLevel,
+    pub l2: CacheLevel,
+    tick: u64,
+}
+
+impl Default for Profiler {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tage: TagePredictor::default(),
+            l1i: CacheLevel::new(64, 4, 64),
+            l1d: CacheLevel::new(64, 4, 64),
+            l2: CacheLevel::new(256, 8, 64),
+            tick: 0,
+        }
+    }
+}
+
+impl Profiler {
+    pub fn record_fetch(&mut self, mode: PrivilegeMode, paddr: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.tick += 1;
+        if !self.l1i.access(mode, paddr, self.tick) {
+            self.l2.access(mode, paddr, self.tick);
+        }
+    }
+
+    pub fn record_data(&mut self, mode: PrivilegeMode, paddr: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.tick += 1;
+        if !self.l1d.access(mode, paddr, self.tick) {
+            self.l2.access(mode, paddr, self.tick);
+        }
+    }
+
+    pub fn record_branch(&mut self, mode: PrivilegeMode, pc: u32, taken: bool) {
+        if !self.enabled {
+            return;
+        }
+        self.tage.predict_and_update(mode, pc, taken);
+    }
+
+    pub fn format_report(&self, user_tlb: (u64, u64), kernel_tlb: (u64, u64)) -> String {
+        let pct = |num: u64, den: u64| -> f64 {
+            if den == 0 {
+                0.0
+            } else {
+                (num as f64) * 100.0 / (den as f64)
+            }
+        };
+        format!(
+            "=== Microarchitectural Profile ===\n\
+             TAGE Branch Predictor:\n\
+               User:   {} branches, {} mispredicts ({:.2}% miss)\n\
+               Kernel: {} branches, {} mispredicts ({:.2}% miss)\n\
+             L1I Cache:\n\
+               User:   {} hits, {} misses ({:.2}% miss)\n\
+               Kernel: {} hits, {} misses ({:.2}% miss)\n\
+             L1D Cache:\n\
+               User:   {} hits, {} misses ({:.2}% miss)\n\
+               Kernel: {} hits, {} misses ({:.2}% miss)\n\
+             L2 Cache:\n\
+               User:   {} hits, {} misses ({:.2}% miss)\n\
+               Kernel: {} hits, {} misses ({:.2}% miss)\n\
+             Sv32 TLB:\n\
+               User:   {} hits, {} misses ({:.2}% miss)\n\
+               Kernel: {} hits, {} misses ({:.2}% miss)",
+            self.tage.user_branches,
+            self.tage.user_mispredicts,
+            pct(self.tage.user_mispredicts, self.tage.user_branches),
+            self.tage.kernel_branches,
+            self.tage.kernel_mispredicts,
+            pct(self.tage.kernel_mispredicts, self.tage.kernel_branches),
+            self.l1i.user_hits,
+            self.l1i.user_misses,
+            pct(self.l1i.user_misses, self.l1i.user_hits + self.l1i.user_misses),
+            self.l1i.kernel_hits,
+            self.l1i.kernel_misses,
+            pct(self.l1i.kernel_misses, self.l1i.kernel_hits + self.l1i.kernel_misses),
+            self.l1d.user_hits,
+            self.l1d.user_misses,
+            pct(self.l1d.user_misses, self.l1d.user_hits + self.l1d.user_misses),
+            self.l1d.kernel_hits,
+            self.l1d.kernel_misses,
+            pct(self.l1d.kernel_misses, self.l1d.kernel_hits + self.l1d.kernel_misses),
+            self.l2.user_hits,
+            self.l2.user_misses,
+            pct(self.l2.user_misses, self.l2.user_hits + self.l2.user_misses),
+            self.l2.kernel_hits,
+            self.l2.kernel_misses,
+            pct(self.l2.kernel_misses, self.l2.kernel_hits + self.l2.kernel_misses),
+            user_tlb.0,
+            user_tlb.1,
+            pct(user_tlb.1, user_tlb.0 + user_tlb.1),
+            kernel_tlb.0,
+            kernel_tlb.1,
+            pct(kernel_tlb.1, kernel_tlb.0 + kernel_tlb.1),
+        )
+    }
+}
