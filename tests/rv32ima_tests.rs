@@ -83,3 +83,58 @@ fn test_sv32_mmu_translation_and_page_fault() {
 }
 
 #[test]
+fn test_uart_tx_and_profiler_stats() {
+    let mut m = Machine::new(1024 * 1024, RAM_BASE as u32);
+    m.bus.uart.echo_stdout = false;
+
+    let prog = [
+        0x1000_00b7,
+        0x0410_0113,
+        0x0020_8023,
+        0x0000_0063,
+    ];
+    write_program(&mut m, RAM_BASE, &prog);
+    m.run(6);
+
+    assert_eq!(m.bus.uart.take_tx(), b"A");
+    assert!(m.bus.profiler.tage.kernel_branches >= 1);
+    assert!(m.bus.profiler.l1i.kernel_hits + m.bus.profiler.l1i.kernel_misses >= 6);
+}
+
+#[test]
+fn test_privilege_ecall_and_mret() {
+    let mut m = Machine::new(1024 * 1024, RAM_BASE as u32);
+    m.cpu.csr.write(MTVEC, 0x8000_0020);
+    m.cpu.csr.write(MEPC, 0x8000_0008);
+
+    let prog = [
+        0x3020_0073,
+        0x0000_0013,
+        0x0000_0073,
+    ];
+    write_program(&mut m, RAM_BASE, &prog);
+    m.step();
+    assert_eq!(m.cpu.mode, PrivilegeMode::User);
+    assert_eq!(m.cpu.pc, 0x8000_0008);
+
+    m.step();
+    assert_eq!(m.cpu.mode, PrivilegeMode::Machine);
+    assert_eq!(m.cpu.csr.read(MCAUSE, 0), Some(8));
+    assert_eq!(m.cpu.pc, 0x8000_0020);
+    let _ = m.cpu.csr.read(MSTATUS, 0);
+}
+
+#[test]
+fn test_difftest_lockstep_comparison() {
+    let mut m = Machine::new(1024 * 1024, RAM_BASE as u32);
+    let prog = [0x0050_0093];
+    write_program(&mut m, RAM_BASE, &prog);
+    m.step();
+
+    let dut = ArchState::from_cpu(&m.cpu);
+    let ref_ok = parse_trace_line("pc=0x80000004 x1=0x00000005 mstatus=0x0 satp=0x0").unwrap();
+    assert_eq!(dut.diff(&ref_ok, 1), None);
+
+    let ref_bad = parse_trace_line("pc=0x80000004 x1=0x00000006 mstatus=0x0 satp=0x0").unwrap();
+    assert!(dut.diff(&ref_bad, 1).is_some());
+}
