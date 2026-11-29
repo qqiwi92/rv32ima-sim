@@ -35,6 +35,8 @@ cargo run --release -- prog.bin --bin --max-steps 5000000 --profile
 cargo run --release -- prog.bin --bin --difftest reference.trace
 ```
 
+Expected trace line format: `pc=0x80000000 x1=0x... mstatus=0x... satp=0x...`.
+
 ## Sample `--profile` Output
 
 5,000,000 instructions in `--release` (~4.4 MIPS with TAGE + L1I/L1D/L2 instrumentation turned on):
